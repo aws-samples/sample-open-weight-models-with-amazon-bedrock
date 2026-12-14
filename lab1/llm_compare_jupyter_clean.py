@@ -10,8 +10,7 @@ import pandas as pd
 from IPython.display import display
 import time
 
-# Global pricing data
-_external_pricing_data = None
+from pricing import fetch_bedrock_pricing, has_inference_profile
 
 # Always-reasoning models that reject sampling parameters like temperature
 MODELS_WITHOUT_SAMPLING_PARAMS = ["moonshotai.kimi-k3"]
@@ -27,7 +26,7 @@ class LLMCall:
         self.ttft = 0
         self.input_tokens = 0
         self.output_tokens = 0
-        self.cost = 0
+        self.cost = None
         self.pricing_info = None
         self.successful_region = None
         self.tokens_per_word = 0
@@ -35,60 +34,27 @@ class LLMCall:
         self.throughput_tokens_per_sec = 0
         self.throughput_words_per_sec = 0
 
-def set_pricing_data(bedrock_pricing_json):
-    """Set external pricing data to avoid recalculation"""
-    global _external_pricing_data
-    _external_pricing_data = bedrock_pricing_json
-    print(f"✅ Using provided pricing data for {len(bedrock_pricing_json)} models")
+def calculate_model_cost_simple(model_id, input_tokens, output_tokens, pricing_data):
+    """Calculate token cost from models.dev, or return None if unlisted."""
+    model_pricing = pricing_data.get(model_id)
+    if not model_pricing:
+        return None, None
 
-def find_model_pricing(model_id, pricing_data):
-    """Find pricing with simple fallback logic"""
-    if model_id in pricing_data:
-        return pricing_data[model_id]
-    
-    # Try without region prefix
-    for prefix in ["us.", "eu.", "ap."]:
-        if model_id.startswith(prefix):
-            clean_id = model_id[len(prefix):]
-            if clean_id in pricing_data:
-                return pricing_data[clean_id]
-    
-    return None
+    # Pricing is per 1M tokens, convert to actual usage.
+    input_cost = (input_tokens / 1_000_000) * model_pricing['input']
+    output_cost = (output_tokens / 1_000_000) * model_pricing['output']
+    return input_cost + output_cost, model_pricing
 
-def calculate_model_cost_simple(model_id, input_tokens, output_tokens, pricing_data=None):
-    """Calculate cost using provided pricing data or fallback to estimates"""
-    
-    if pricing_data is None:
-        pricing_data = _external_pricing_data or {}
-    
-    model_pricing = find_model_pricing(model_id, pricing_data)
-    
-    if model_pricing:
-        # Pricing is per 1M tokens, convert to actual usage
-        input_cost = (input_tokens / 1_000_000) * model_pricing['input']
-        output_cost = (output_tokens / 1_000_000) * model_pricing['output']
-        total_cost = input_cost + output_cost
-        return total_cost, model_pricing
-    else:
-        # Fallback to simple estimation
-        fallback_cost = (input_tokens + output_tokens) * 0.0001
-        return fallback_cost, None
-
-def parse_model_input(model_input):
-    """Parse model input - simplified for direct model IDs"""
+def parse_model_input(model_input, pricing_data):
+    """Parse a model configuration and use its listed pricing entry."""
     if isinstance(model_input, dict):
-        # Clean model_id in dict if present
-        if 'model_id' in model_input:
-            model_input['model_id'] = model_input['model_id'].strip()
-        return model_input
+        config = model_input.copy()
+        config['model_id'] = config['model_id'].strip()
+        return config
 
-    # Clean whitespace and tabs from model ID string
     clean_model_id = str(model_input).strip()
-
-    # Use the name from pricing data if available, otherwise derive from model ID
-    pricing_data = _external_pricing_data or {}
-    pricing_info = find_model_pricing(clean_model_id, pricing_data)
-    if pricing_info and 'name' in pricing_info:
+    pricing_info = pricing_data.get(clean_model_id)
+    if pricing_info:
         name = pricing_info['name']
     else:
         name = clean_model_id.split('.', 1)[-1].replace('-', ' ').title()
@@ -99,7 +65,7 @@ def get_region_display(llm_call):
     if hasattr(llm_call, 'successful_region') and llm_call.successful_region:
         region = llm_call.successful_region
         return region + (' (fallback)' if region != 'us-east-1' else ' (default)')
-    elif any(llm_call.model_id.startswith(prefix) for prefix in ["us.", "eu.", "ap."]):
+    elif has_inference_profile(llm_call.model_id):
         return f"{llm_call.model_id.split('.')[0].upper()} prefix"
     return 'us-east-1 (default)'
 
@@ -162,7 +128,7 @@ def _bedrock_call_with_timeout(client, model_id, prompt, timeout_single_llm_sec=
     
     return result
 
-def call_bedrock_sync(llm_call, prompt, pricing_data=None, timeout_single_llm_sec=30):
+def call_bedrock_sync(llm_call, prompt, pricing_data, timeout_single_llm_sec=30):
     """Synchronous call to Bedrock with region fallback and cross-region retry"""
     
     regions_to_try = ['us-east-1', 'us-west-2']
@@ -171,7 +137,7 @@ def call_bedrock_sync(llm_call, prompt, pricing_data=None, timeout_single_llm_se
     
     # List of model IDs to try (original + cross-region prefixes)
     model_ids_to_try = [llm_call.model_id]
-    if not any(llm_call.model_id.startswith(prefix) for prefix in ["us.", "eu.", "ap."]):
+    if not has_inference_profile(llm_call.model_id):
         model_ids_to_try.extend([f"us.{llm_call.model_id}", f"eu.{llm_call.model_id}", f"ap.{llm_call.model_id}"])
     
     last_error = None
@@ -207,10 +173,11 @@ def call_bedrock_sync(llm_call, prompt, pricing_data=None, timeout_single_llm_se
                 # Calculate metrics
                 calculate_metrics(llm_call)
                 
-                # Calculate cost using original model_id for pricing lookup
-                original_model_id = model_ids_to_try[0]
+                # Price the model ID that actually succeeded, not a fallback alias.
+                if model_id not in pricing_data:
+                    pricing_data.update(fetch_bedrock_pricing([model_id]))
                 llm_call.cost, llm_call.pricing_info = calculate_model_cost_simple(
-                    original_model_id, llm_call.input_tokens, llm_call.output_tokens, pricing_data)
+                    model_id, llm_call.input_tokens, llm_call.output_tokens, pricing_data)
                 
                 return  # Success
                 
@@ -268,13 +235,12 @@ def display_model_result(llm_call, index, total):
         print(f"Throughput:    N/A")
     
     # Cost
-    cost_cents = llm_call.cost * 100
     if llm_call.pricing_info:
-        print(f"Cost:          {cost_cents:.4f}¢ (Real pricing)")
+        print(f"Cost:          {llm_call.cost * 100:.4f}¢ (models.dev pricing)")
         print(f"Input Rate:    ${llm_call.pricing_info['input']}/1M tokens")
         print(f"Output Rate:   ${llm_call.pricing_info['output']}/1M tokens")
     else:
-        print(f"Cost:          {cost_cents:.4f}¢ (Estimated)")
+        print("Cost:          N/A (not listed by models.dev)")
     
     # Response
     print(f"\n📝 Response:")
@@ -297,7 +263,7 @@ def create_results_dataframe(llm_calls):
             'Model_ID': llm.model_id,
             'Region': get_region_display(llm),
             'Status': llm.status,
-            'Cost_Cents': round(llm.cost * 100, 4),
+            'Cost_Cents': round(llm.cost * 100, 4) if llm.cost is not None else None,
             'Latency_s': round(llm.latency, 2),
             'TTFT_s': round(llm.ttft, 3),
             'Input_Tokens': llm.input_tokens,
@@ -307,7 +273,7 @@ def create_results_dataframe(llm_calls):
             'Tokens_Per_Word': round(llm.tokens_per_word, 2),
             'Throughput_tokens_per_sec': round(llm.throughput_tokens_per_sec, 1),
             'Throughput_words_per_sec': round(llm.throughput_words_per_sec, 1),
-            'Pricing_Type': 'Real' if llm.pricing_info else 'Estimated',
+            'Pricing_Type': 'models.dev' if llm.pricing_info else 'Unavailable',
             'Input_Rate_Per_1M': llm.pricing_info['input'] if llm.pricing_info else 'N/A',
             'Output_Rate_Per_1M': llm.pricing_info['output'] if llm.pricing_info else 'N/A',
             'Response': llm.response
@@ -315,28 +281,31 @@ def create_results_dataframe(llm_calls):
     
     return pd.DataFrame(results_data)
 
-def compare_models_simple(models, prompt, pricing_data=None, timeout_single_llm_sec=30):
+def compare_models_simple(models, prompt, pricing_data, timeout_single_llm_sec=30):
     """
     Main function for comparing models in Jupyter notebooks
     
     Args:
         models: List of model IDs or name:model_id strings
         prompt: The question/prompt to send to models
-        pricing_data: Optional bedrock_pricing_json dict for real pricing
+        pricing_data: Model pricing returned by fetch_bedrock_pricing().
         timeout_single_llm_sec: Timeout for each model call (default: 30 seconds)
-    
+
     Returns:
-        DataFrame with results for further analysis
+        DataFrame with results for further analysis. Cost is None when the
+        successful model ID is not listed by models.dev.
     """
-    
-    # Set pricing data first so parse_model_input can look up display names
-    if pricing_data:
-        set_pricing_data(pricing_data)
-    else:
-        print("💰 Using estimated pricing (no pricing data provided)")
+    # Check only the requested models. Retry profiles are priced if one is
+    # actually used, so unlisted hypothetical retries do not cause warnings.
+    requested_ids = [
+        model["model_id"].strip() if isinstance(model, dict) else str(model).strip()
+        for model in models
+    ]
+    pricing_data = pricing_data | fetch_bedrock_pricing(requested_ids)
+
 
     # Parse model configurations
-    model_configs = [parse_model_input(m) for m in models]
+    model_configs = [parse_model_input(m, pricing_data) for m in models]
 
     print(f"🚀 Comparing {len(model_configs)} models...")
     print(f"⏱️  Each model will timeout after {timeout_single_llm_sec} seconds")
@@ -350,7 +319,7 @@ def compare_models_simple(models, prompt, pricing_data=None, timeout_single_llm_
     print("📝 TOKENS:           Input/Output token counts")
     print("🔤 TOKENS/WORD:      Tokenization efficiency (lower is better)")
     print("🚀 THROUGHPUT:       Tokens and words generated per second (higher is better)")
-    print("💰 COST (¢):         Actual cost based on AWS Bedrock pricing")
+    print("💰 COST (¢):         Input/output token cost (using models.dev listed rates)")
     print("🌍 REGION FALLBACK:  us-east-1 → us-west-2, plus us./eu./ap. prefixes")
     print("=" * 80)
     print()
@@ -373,16 +342,13 @@ def compare_models_simple(models, prompt, pricing_data=None, timeout_single_llm_
     # Create and display results DataFrame
     df = create_results_dataframe(llm_calls)
     
-    # print("📊 SUMMARY TABLE (ordered by increasing cost):")
-    summary_df = df.drop('Response', axis=1).sort_values('Cost_Cents', ascending=True)
-    # display(summary_df)
-    
     # Performance highlights
     completed_df = df[df['Status'] == 'Complete']
+    priced_df = completed_df.dropna(subset=['Cost_Cents'])
     if not completed_df.empty:
         fastest_overall = completed_df.loc[completed_df['Latency_s'].idxmin()]
         fastest_ttft = completed_df.loc[completed_df['TTFT_s'].idxmin()]
-        cheapest = completed_df.loc[completed_df['Cost_Cents'].idxmin()]
+        cheapest = priced_df.loc[priced_df['Cost_Cents'].idxmin()] if not priced_df.empty else None
         most_efficient = completed_df.loc[completed_df['Tokens_Per_Word'].idxmin()]
         highest_throughput_tokens = completed_df.loc[completed_df['Throughput_tokens_per_sec'].idxmax()]
         highest_throughput_words = completed_df.loc[completed_df['Throughput_words_per_sec'].idxmax()]
@@ -392,7 +358,8 @@ def compare_models_simple(models, prompt, pricing_data=None, timeout_single_llm_
         print(f"⚡ Fastest TTFT: {fastest_ttft['Model']} ({fastest_ttft['TTFT_s']}s)")
         print(f"🚀 Highest throughput tokens: {highest_throughput_tokens['Model']} ({highest_throughput_tokens['Throughput_tokens_per_sec']:.1f} tokens/sec)")
         print(f"🚀 Highest throughput words: {highest_throughput_words['Model']} ({highest_throughput_words['Throughput_words_per_sec']:.1f} words/sec)")
-        print(f"💰 Cheapest: {cheapest['Model']} ({cheapest['Cost_Cents']:.4f}¢)")
+        if cheapest is not None:
+            print(f"💰 Cheapest: {cheapest['Model']} ({cheapest['Cost_Cents']:.4f}¢)")
         print(f"🔤 Most efficient: {most_efficient['Model']} ({most_efficient['Tokens_Per_Word']:.2f} tokens/word)")
     
     return df
@@ -439,4 +406,4 @@ pd.set_option('display.width', None)
 if __name__ == "__main__":
     print("🚀 Minimal LLM Comparison Tool")
     print("Usage: from llm_compare_jupyter_clean import compare_models_simple")
-    print("df = compare_models_simple(models, prompt, bedrock_pricing_json)")
+    print("df = compare_models_simple(models, prompt, bedrock_pricing)")
